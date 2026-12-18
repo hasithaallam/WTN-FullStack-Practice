@@ -1,3 +1,4 @@
+
 HELP.md
 target/
 .mvn/wrapper/maven-wrapper.jar
@@ -31,3 +32,13 @@ build/
 
 ### VS Code ###
 .vscode/
+
+### Temporary Error Logs ###
+*-errors.txt
+error-log.txt
+all-errors.txt
+final-errors.txt
+maven-errors.txt
+test-errors.txt
+# Local database credentials
+src/main/resources/application.properties
