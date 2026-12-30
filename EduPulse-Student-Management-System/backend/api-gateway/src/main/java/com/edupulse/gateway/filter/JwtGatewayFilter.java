@@ -94,6 +94,7 @@ public class JwtGatewayFilter implements GlobalFilter, Ordered {
         exchange.getResponse().getHeaders().setContentType(MediaType.APPLICATION_JSON);
         byte[] bytes = JsonUtil.toJson(ErrorResponse.of(401, "Unauthorized", message, exchange.getRequest().getURI().getPath()))
                 .getBytes(StandardCharsets.UTF_8);
+        exchange.getResponse().getHeaders().setContentLength(bytes.length);
         DataBuffer buf = exchange.getResponse().bufferFactory().wrap(bytes);
         return exchange.getResponse().writeWith(Mono.just(buf));
     }

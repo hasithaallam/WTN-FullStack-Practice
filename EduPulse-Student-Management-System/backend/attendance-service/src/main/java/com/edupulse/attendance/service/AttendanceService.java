@@ -68,6 +68,7 @@ public class AttendanceService {
             saved.add(persisted);
 
             AttendanceStats stats = calculateStats(item.studentId(), req.courseId());
+            publishAttendanceUpdated(stats, req.attendanceDate(), normalizedStatus);
             if (stats.totalClasses() >= 2 && stats.belowThreshold()) {
                 publishLowAttendanceAlert(stats);
             }
@@ -161,6 +162,26 @@ public class AttendanceService {
 
     private double round(double v) {
         return BigDecimal.valueOf(v).setScale(2, RoundingMode.HALF_UP).doubleValue();
+    }
+
+    private void publishAttendanceUpdated(AttendanceStats stats, LocalDate date, String status) {
+        if (!kafkaEnabled) return;
+        NotificationEvent event = NotificationEvent.create(
+                EventTopics.ATTENDANCE_UPDATED,
+                null,
+                "STUDENT",
+                "Attendance Updated: " + (stats.courseCode() != null ? stats.courseCode() : "Course"),
+                (stats.studentName() != null ? stats.studentName() : "Student #" + stats.studentId())
+                        + " marked " + status + " on " + date + " (current: " + stats.percentage() + "%).",
+                "ATTENDANCE_UPDATE",
+                "/student/attendance"
+        );
+        try {
+            kafkaTemplate.send(event.topic(), event.eventId(), JsonUtil.toJson(event));
+            log.info("Published attendance updated Kafka event for student {} course {}", stats.studentId(), stats.courseId());
+        } catch (Exception ex) {
+            log.warn("Kafka unavailable; skipped attendance updated event: {}", ex.getMessage());
+        }
     }
 
     private void publishLowAttendanceAlert(AttendanceStats stats) {

@@ -36,6 +36,7 @@ class AttendanceServiceTest {
 
         var saved = svc.markBulk(req);
         assertEquals(1, saved.size());
+        verify(kafka, times(1)).send(eq("edupulse.attendance.updated"), anyString(), anyString());
         verify(kafka, times(1)).send(eq("edupulse.attendance.low"), anyString(), anyString());
     }
 

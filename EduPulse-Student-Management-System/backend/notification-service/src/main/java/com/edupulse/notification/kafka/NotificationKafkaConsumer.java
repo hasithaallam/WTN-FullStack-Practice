@@ -24,6 +24,7 @@ public class NotificationKafkaConsumer {
             topics = {
                     EventTopics.STUDENT_REGISTERED,
                     EventTopics.ENROLLMENT_COMPLETED,
+                    EventTopics.ATTENDANCE_UPDATED,
                     EventTopics.ATTENDANCE_LOW,
                     EventTopics.MARKS_PUBLISHED,
                     EventTopics.RESULT_ANNOUNCED,

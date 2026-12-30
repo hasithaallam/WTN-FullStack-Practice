@@ -6,6 +6,7 @@ build/
 *.jar
 *.war
 *.log
+*.tsbuildinfo
 
 # Node
 node_modules/
@@ -29,6 +30,8 @@ Thumbs.db
 # Kafka local data
 kafka-logs/
 kraft-combined-logs/
+scripts/kafka-edupulse.properties
+docs/runtime-verification-raw.log
 
 # Temp / screenshots staging
 coverage/

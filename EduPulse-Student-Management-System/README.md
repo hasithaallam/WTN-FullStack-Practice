@@ -11,7 +11,7 @@ A production-style full-stack **Wipro TalentNext Capstone Project** built with *
 - **Real Academic Workflows:** Registration & login, student/faculty/department/semester/course CRUD, duplicate-prevented course enrollment, daily attendance (`PRESENT`/`ABSENT`/`LATE`), internal & external marks validation, automatic grade/SGPA calculation, result publication.
 - **Rule-Based Academic Risk Engine (`RULE_BASED_V1`):** Transparent deterministic scoring engine (explicitly **not** a trained ML model) analyzing attendance %, marks %, failed courses, and internal-vs-external gap to classify `LOW` / `MEDIUM` / `HIGH` risk with human-readable reasons.
 - **Faculty Intervention Workflow:** Create counselling/action plans, track status (`OPEN` → `IN_PROGRESS` → `FOLLOW_UP` → `RESOLVED`), and compare baseline vs current metrics.
-- **Event-Driven Kafka Notifications:** 7 topics for registration, enrollment, low-attendance alerts, marks published, results announced, interventions, and announcements — consumed into the live Notification Centre with unread badge.
+- **Event-Driven Kafka Notifications:** 8 topics for registration, enrollment, attendance updates, low-attendance alerts, marks published, results announced, interventions, and announcements — consumed into the live Notification Centre with unread badge.
 - **Help Centre:** Searchable FAQs and support ticket tracking with Admin status management.
 
 ---
@@ -97,6 +97,8 @@ Set `EDUPULSE_DEMO_PASSWORD` before first startup (local dev default fallback: `
 - [Architecture & Mermaid Diagrams](docs/architecture.md)
 - [Database ER Diagram & Schema](docs/database-er.md)
 - [API Reference](docs/api-reference.md)
+- [Kafka Event Flow](docs/kafka-event-flow.md)
+- [Test Report](docs/test-report.md)
 - [Wipro 100-Mark Evaluation Mapping](docs/evaluation-mapping.md)
 - [Demo Script & Viva Q&A Guide](docs/viva-guide.md)
 
