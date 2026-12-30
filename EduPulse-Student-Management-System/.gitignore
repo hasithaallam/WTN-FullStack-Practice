@@ -1,0 +1,34 @@
+# Build artifacts
+target/
+dist/
+build/
+*.class
+*.jar
+*.war
+*.log
+
+# Node
+node_modules/
+npm-debug.log*
+.vite/
+
+# Environment & secrets
+.env
+.env.local
+.env.*.local
+*.pem
+*.key
+
+# IDE & OS
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db
+
+# Kafka local data
+kafka-logs/
+kraft-combined-logs/
+
+# Temp / screenshots staging
+coverage/
