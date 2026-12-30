@@ -34,11 +34,12 @@ A production-style full-stack **Wipro TalentNext Capstone Project** built with *
 ## Quick Start (Windows, 8 GB RAM Friendly)
 
 ### 1. Environment Variables
-Copy `.env.example` to `.env` (never commit `.env`!). Provide your local MySQL password via environment variable:
+Copy `.env.example` to `.env` for local configuration. Never commit `.env` or expose credentials.
+
+The startup script securely prompts for the local MySQL password.
+
 ```powershell
-$env:DB_PASSWORD="YOUR_LOCAL_MYSQL_PASSWORD"
-$env:JWT_SECRET="replace-with-a-random-32plus-char-secret"
-```
+.\scripts\start-all.ps1 -KafkaEnabled "false"
 
 ### 2. Initialize MySQL 8.0 Schemas
 Run the non-destructive migration script once in MySQL Workbench or CLI:
@@ -60,14 +61,12 @@ mvn -f backend\pom.xml clean package
 ```
 
 ### 5. Start Microservices
-Launch individual services (low memory) or all at once:
-```powershell
-# Individual service
-.\scripts\start-service.ps1 -Service auth-service -DbPassword $env:DB_PASSWORD
 
-# Or full stack (tuned to 128m-256m heap + SerialGC per JVM)
-.\scripts\start-all.ps1 -DbPassword $env:DB_PASSWORD
-```
+Start all backend microservices using the startup script. Enter your MySQL password when prompted.
+
+```powershell
+.\scripts\start-all.ps1 -KafkaEnabled "false"
+
 
 ### 6. Start React Frontend
 ```powershell
@@ -75,10 +74,10 @@ cd frontend
 npm install
 npm run dev
 ```
-Open **http://localhost:5173**
+Open **http://localhost:5174**
 
 ### Demo Accounts (Seeded Locally)
-Set `EDUPULSE_DEMO_PASSWORD` before first startup (local dev default fallback: `EduPulse@2026`):
+Demo accounts are seeded locally on first startup. Configure your own demo password using the `EDUPULSE_DEMO_PASSWORD` environment variable.
 - **Admin:** `admin@edupulse.edu`
 - **Faculty:** `faculty@edupulse.edu`
 - **Student:** `student@edupulse.edu` (Hasitha Allam — `LOW` risk)
