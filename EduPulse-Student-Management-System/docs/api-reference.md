@@ -1,4 +1,4 @@
-# EduPulse API Reference (via API Gateway `http://localhost:8080`)
+# EduPulse API Reference (via API Gateway `http://localhost:18080`)
 
 | Service | Method | Endpoint | Roles | Purpose |
 |---|---|---|---|---|

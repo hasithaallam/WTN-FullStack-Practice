@@ -20,8 +20,8 @@ A production-style full-stack **Wipro TalentNext Capstone Project** built with *
 
 | Service | Port | MySQL Schema | Responsibility |
 |---|---:|---|---|
-| `api-gateway` | `8080` | — | Centralized routing, JWT validation, CORS, spoof-header stripping |
-| `auth-service` | `8081` | `edupulse_auth` | Registration, login, JWT, BCrypt, forgot/reset/change password, user mgmt |
+| `api-gateway` | `18080` | — | Centralized routing, JWT validation, CORS, spoof-header stripping |
+| `auth-service` | `18081` | `edupulse_auth` | Registration, login, JWT, BCrypt, forgot/reset/change password, user mgmt |
 | `student-service` | `8082` | `edupulse_student` | Student CRUD, profiles, status, search/filter/pagination, self-update |
 | `faculty-service` | `8083` | `edupulse_faculty` | Faculty CRUD, department mapping, faculty–course assignments |
 | `course-service` | `8084` | `edupulse_course` | Departments, semesters, courses, enrollments & capacity checks |

@@ -1,13 +1,21 @@
 ﻿<#
-  EduPulse – Secure Local Runtime Verification Script (Tasks 2–6)
-  - Prompts for local MySQL root password using hidden SecureString input (NEVER echoed, logged, or saved).
-  - Runs ONLY non-destructive migrations (CREATE DATABASE/TABLE IF NOT EXISTS).
-  - Starts microservices sequentially / in small pairs with ultra-lightweight JVM settings (-Xms96m -Xmx160m -XX:+UseSerialGC).
-  - Executes Auth, RBAC, Kafka event, and full 16-step business workflow verification.
-  - Writes ONLY non-secret status output to docs/runtime-verification-raw.log.
+  EduPulse – Hardened Secure Local Runtime Verification Script
+  - NEVER kills or touches external processes on ports 8080 / 8081.
+  - Uses conflict-free default ports: Gateway :18080, AuthService :18081.
+  - Prompts for local MySQL password via hidden SecureString input (NEVER printed, logged, or saved).
+  - Pre-flight checks that ALL target ports are FREE before starting services.
+  - Verifies listening PID matches the launched child JVM PID (prevents false-positive health checks!).
+  - Explicitly logs SKIP for every bypassed check or phase.
+  - Runs non-destructive migrations and verifies AuthDataSeeder (8 users), Admin/Faculty/Student logins,
+    JWT validation, RBAC, Student CRUD, Faculty assignments, Course enrollment, Attendance, Results,
+    Analytics, Interventions, and (with -KafkaEnabled) live Kafka produce -> consume -> MySQL persistence.
+  - Writes sanitized output only to docs/runtime-verification-raw.log.
 #>
 param(
     [string]$DbUser = "root",
+    [int]$GatewayPort = 18080,
+    [int]$AuthPort = 18081,
+    [switch]$KafkaEnabled = $true,
     [string]$KafkaHome = "C:\kafka\kafka_2.13-4.4.0",
     [string]$JavaHome = "C:\Program Files\Java\jdk-21",
     [string]$MysqlExe = "C:\Program Files\MySQL\MySQL Server 8.0\bin\mysql.exe"
@@ -18,6 +26,7 @@ $root = Split-Path -Parent $PSScriptRoot
 $logPath = Join-Path $root "docs\runtime-verification-raw.log"
 $javaExe = Join-Path $JavaHome "bin\java.exe"
 $migSql = Join-Path $root "database\migrations\V1__init_edupulse_schemas.sql"
+$gwUrl = "http://localhost:$GatewayPort"
 
 "" | Set-Content -Path $logPath -Encoding UTF8
 function Log([string]$msg) {
@@ -26,22 +35,57 @@ function Log([string]$msg) {
     Add-Content -Path $logPath -Value $line -Encoding UTF8
 }
 
-function Start-Svc([string]$name, [int]$port, [bool]$kafkaEnabled = $false) {
-    $jar = Join-Path $root "backend\$name\target\$name-1.0.0.jar"
-    if (-not (Test-Path $jar)) { Log "FAIL $name => JAR missing: $jar"; return $null }
-    $env:KAFKA_ENABLED = if ($kafkaEnabled) { "true" } else { "false" }
-    $proc = Start-Process -FilePath $javaExe -ArgumentList "-Xms96m","-Xmx160m","-XX:+UseSerialGC","-jar",$jar -PassThru -WindowStyle Hidden
-    $up = $false
-    for ($i = 0; $i -lt 45; $i++) {
-        Start-Sleep -Seconds 1
-        if ($proc.HasExited) { Log "FAIL $name => exited early (code $($proc.ExitCode))"; return $null }
-        try {
-            $h = Invoke-RestMethod -Uri "http://localhost:$port/actuator/health" -TimeoutSec 2
-            if ($h.status -eq "UP") { $up = $true; break }
-        } catch {}
+function Test-PortFree([int]$port) {
+    $c = Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue
+    return ($null -eq $c)
+}
+
+function Start-Svc([string]$name, [int]$port, [bool]$enableKafka = $false) {
+    if (-not (Test-PortFree $port)) {
+        $owner = (Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1).OwningProcess
+        Log "FAIL $name (:$port) => pre-flight port conflict (already owned by PID $owner); refusing to start"
+        return $null
     }
-    if ($up) { Log "PASS $name (:$port) => /actuator/health UP (PID $($proc.Id))"; return $proc }
-    Log "FAIL $name (:$port) => health timeout"
+    $jar = Join-Path $root "backend\$name\target\$name-1.0.0.jar"
+    if (-not (Test-Path $jar)) {
+        Log "FAIL $name => JAR missing: $jar"
+        return $null
+    }
+    $env:KAFKA_ENABLED = if ($enableKafka) { "true" } else { "false" }
+    $outFile = Join-Path $env:TEMP "edupulse-$name-out.log"
+    $errFile = Join-Path $env:TEMP "edupulse-$name-err.log"
+    Remove-Item $outFile,$errFile -Force -ErrorAction SilentlyContinue
+
+    $proc = Start-Process -FilePath $javaExe -ArgumentList "-Xms96m","-Xmx160m","-XX:+UseSerialGC","-jar",$jar `
+        -RedirectStandardOutput $outFile -RedirectStandardError $errFile -PassThru -WindowStyle Hidden
+
+    $up = $false
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    for ($i = 0; $i -lt 55; $i++) {
+        Start-Sleep -Seconds 1
+        if ($proc.HasExited) {
+            Log "FAIL $name (:$port) => exited early (code $($proc.ExitCode))"
+            return $null
+        }
+        $listener = Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($listener -and $listener.OwningProcess -ne $proc.Id) {
+            Log "FAIL $name (:$port) => foreign PID $($listener.OwningProcess) bound port (expected $($proc.Id))"
+            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+            return $null
+        }
+        if ($listener -and $listener.OwningProcess -eq $proc.Id) {
+            try {
+                $h = Invoke-RestMethod -Uri "http://localhost:$port/actuator/health" -TimeoutSec 2
+                if ($h.status -eq "UP") { $up = $true; break }
+            } catch {}
+        }
+    }
+    $sw.Stop()
+    if ($up) {
+        Log "PASS $name (:$port) => /actuator/health UP (PID $($proc.Id), verified owner, $($sw.Elapsed.Seconds)s)"
+        return $proc
+    }
+    Log "FAIL $name (:$port) => health timeout after $($sw.Elapsed.Seconds)s"
     Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
     return $null
 }
@@ -49,6 +93,7 @@ function Start-Svc([string]$name, [int]$port, [bool]$kafkaEnabled = $false) {
 function Stop-Svc($proc, [string]$name) {
     if ($proc -and -not $proc.HasExited) {
         Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 400
         Log "INFO stopped $name (PID $($proc.Id))"
     }
 }
@@ -59,7 +104,7 @@ function Invoke-Api([string]$method, [string]$url, [string]$token = "", $body = 
     $params = @{ Method = $method; Uri = $url; Headers = $headers; TimeoutSec = 10; ErrorAction = "Stop" }
     if ($body -ne $null) {
         $params["ContentType"] = "application/json"
-        $params["Body"] = ($body | ConvertTo-Json -Depth 5 -Compress)
+        $params["Body"] = ($body | ConvertTo-Json -Depth 6 -Compress)
     }
     return Invoke-RestMethod @params
 }
@@ -74,11 +119,66 @@ function Expect-Fail([string]$label, [string]$method, [string]$url, [string]$tok
         $code = 0
         if ($_.Exception.Response) { $code = [int]$_.Exception.Response.StatusCode }
         if ($code -eq $expectedCode) { Log "PASS $label => HTTP $code" }
-        else { Log "WARN $label => expected HTTP $expectedCode but got HTTP $code" }
+        else { Log "FAIL $label => expected HTTP $expectedCode but got HTTP $code" }
     }
 }
 
-# ---- 1. Secure hidden MySQL password prompt (process-scoped only) ----
+function Start-Kafka() {
+    if (-not (Test-PortFree 9092)) {
+        Log "INFO Kafka port 9092 already listening; reusing existing broker"
+        return $false
+    }
+    $env:KAFKA_HEAP_OPTS = "-Xmx320M -Xms160M"
+    $cfg = Join-Path $PSScriptRoot "kafka-edupulse.properties"
+    $dataDir = "C:/kafka/kafka_2.13-4.4.0/data/kraft-edupulse"
+    if (-not (Test-Path $cfg)) {
+        $src = Get-Content "$KafkaHome\config\server.properties" -Raw
+        Set-Content -Path $cfg -Value ($src -replace "log\.dirs=.*", "log.dirs=$dataDir") -Encoding ASCII
+    }
+    $meta = Join-Path ($dataDir -replace '/', '\') "meta.properties"
+    if (-not (Test-Path $meta)) {
+        $cid = & "$KafkaHome\bin\windows\kafka-storage.bat" random-uuid
+        & "$KafkaHome\bin\windows\kafka-storage.bat" format -t $cid -c $cfg --standalone | Out-Null
+    }
+    Start-Process -FilePath "$KafkaHome\bin\windows\kafka-server-start.bat" -ArgumentList $cfg -WindowStyle Hidden | Out-Null
+    for ($i = 0; $i -lt 35; $i++) {
+        Start-Sleep -Seconds 1
+        if (-not (Test-PortFree 9092)) {
+            Log "PASS Kafka 4.4.0 KRaft broker UP on :9092"
+            return $true
+        }
+    }
+    Log "FAIL Kafka 4.4.0 KRaft failed to bind :9092"
+    return $false
+}
+
+function Stop-Kafka-IfStarted([bool]$startedByUs) {
+    if (-not $startedByUs) { return }
+    & "$KafkaHome\bin\windows\kafka-server-stop.bat" 2>$null | Out-Null
+    Start-Sleep -Seconds 2
+    Get-CimInstance Win32_Process | Where-Object { $_.Name -eq "java.exe" -and $_.CommandLine -like "*kafka.Kafka*" } |
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    Log "INFO stopped temporary Kafka KRaft broker"
+}
+
+# ---- 1. Pre-flight port checks ----
+Log "=== PRE-FLIGHT PORT AVAILABILITY CHECK ==="
+$targetPorts = @($GatewayPort, $AuthPort, 8082, 8083, 8084, 8085, 8086, 8087)
+$portBlocked = $false
+foreach ($pt in $targetPorts) {
+    if (Test-PortFree $pt) { Log "PASS Port $pt FREE" }
+    else {
+        $owner = (Get-NetTCPConnection -LocalPort $pt -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1).OwningProcess
+        Log "FAIL Port $pt IN USE by PID $owner"
+        $portBlocked = $true
+    }
+}
+if ($portBlocked) {
+    Log "ABORT pre-flight check failed; free blocked EduPulse ports and rerun."
+    exit 1
+}
+
+# ---- 2. Hidden MySQL password prompt (process-scoped only) ----
 Write-Host ""
 Write-Host "Enter local MySQL password for user '$DbUser' (input hidden, never logged or saved):" -ForegroundColor Cyan
 $sec = Read-Host -AsSecureString
@@ -89,141 +189,178 @@ $plainPwd = [Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)
 $env:MYSQL_PWD = $plainPwd
 $env:DB_USERNAME = $DbUser
 $env:DB_PASSWORD = $plainPwd
+$env:GATEWAY_PORT = "$GatewayPort"
+$env:AUTH_PORT = "$AuthPort"
+$env:AUTH_SERVICE_URL = "http://localhost:$AuthPort"
 $env:EDUPULSE_SEED_ENABLED = "true"
 $env:JWT_SECRET = "edupulse-local-dev-secret-key-change-in-production-2026-hmac256"
 $demoPw = if ($env:EDUPULSE_DEMO_PASSWORD) { $env:EDUPULSE_DEMO_PASSWORD } else { "EduPulse@2026" }
 
+$kafkaStarted = $false
+$gwProc = $null
 try {
     Log "=== TASK 2: MYSQL 8.0 SCHEMA & MIGRATION VERIFICATION ==="
-    $dbTest = & $MysqlExe -u $DbUser --batch --skip-column-names -e "SELECT VERSION();" 2>&1
-    if ($LASTEXITCODE -ne 0) {
-        Log "FAIL MySQL connectivity failed for user '$DbUser'"
-        exit 1
-    }
-    Log "PASS MySQL connected (version: $dbTest)"
+    $dbVer = & $MysqlExe -u $DbUser --batch --skip-column-names -e "SELECT VERSION();" 2>&1
+    if ($LASTEXITCODE -ne 0) { Log "FAIL MySQL connection failed"; exit 1 }
+    Log "PASS MySQL connected (version: $dbVer)"
 
-    # Run non-destructive migration script
     Get-Content $migSql -Raw | & $MysqlExe -u $DbUser 2>&1 | Out-Null
     if ($LASTEXITCODE -eq 0) { Log "PASS Non-destructive migration V1__init_edupulse_schemas.sql applied" }
-    else { Log "FAIL Migration script returned non-zero exit code $LASTEXITCODE" }
+    else { Log "FAIL Migration returned code $LASTEXITCODE" }
 
-    $schemas = @("edupulse_auth","edupulse_student","edupulse_faculty","edupulse_course","edupulse_attendance","edupulse_result","edupulse_notification")
-    foreach ($s in $schemas) {
+    foreach ($s in @("edupulse_auth","edupulse_student","edupulse_faculty","edupulse_course","edupulse_attendance","edupulse_result","edupulse_notification")) {
         $cnt = & $MysqlExe -u $DbUser --batch --skip-column-names -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='$s';" 2>&1
         Log "SCHEMA $s => $cnt tables"
     }
 
-    # ---- 2. Verify each microservice sequentially with minimal RAM ----
-    Log "=== TASK 3 & 4: SEQUENTIAL MICROSERVICE HEALTH, AUTH & RBAC ==="
+    # Optional Kafka startup (lightweight 320 MB heap)
+    if ($KafkaEnabled) {
+        Log "=== KAFKA 4.4.0 KRAFT STARTUP ==="
+        $kafkaStarted = Start-Kafka
+    } else {
+        Log "SKIP Kafka startup (-KafkaEnabled=false)"
+    }
 
-    # Phase A: auth-service + api-gateway (2 lightweight JVMs ~300 MB total)
-    $authProc = Start-Svc "auth-service" 8081 $false
-    $gwProc = Start-Svc "api-gateway" 8080 $false
+    $useKafka = ($KafkaEnabled -and (-not (Test-PortFree 9092)))
+    $notifBefore = [int](& $MysqlExe -u $DbUser --batch --skip-column-names -e "SELECT COUNT(*) FROM edupulse_notification.notifications;" 2>&1)
+
+    # Start Gateway once (stays up during sequential pairs -> max 3 small JVMs at once)
+    Log "=== PHASE A: API GATEWAY (:$GatewayPort) + AUTH SERVICE (:$AuthPort) ==="
+    $gwProc = Start-Svc "api-gateway" $GatewayPort $false
+    $authProc = Start-Svc "auth-service" $AuthPort $useKafka
 
     $adminToken = ""; $facultyToken = ""; $studentToken = ""
-    if ($authProc -and $gwProc) {
-        Expect-Fail "Gateway unauthenticated /api/students" "GET" "http://localhost:8080/api/students" "" 401
-        Expect-Fail "Gateway invalid JWT /api/students" "GET" "http://localhost:8080/api/students" "bad.jwt.token" 401
+    if ($gwProc -and $authProc) {
+        $userCount = [int](& $MysqlExe -u $DbUser --batch --skip-column-names -e "SELECT COUNT(*) FROM edupulse_auth.users;" 2>&1)
+        if ($userCount -ge 8) { Log "PASS AuthDataSeeder => edupulse_auth.users has $userCount accounts" }
+        else { Log "FAIL AuthDataSeeder => expected >=8 users, found $userCount" }
 
-        $adminLogin = Invoke-Api "POST" "http://localhost:8080/api/auth/login" "" @{ email = "admin@edupulse.edu"; password = $demoPw }
+        Expect-Fail "Gateway unauthenticated /api/students" "GET" "$gwUrl/api/students" "" 401
+        Expect-Fail "Gateway invalid JWT /api/students" "GET" "$gwUrl/api/students" "bad.jwt.token" 401
+
+        $adminLogin = Invoke-Api "POST" "$gwUrl/api/auth/login" "" @{ email = "admin@edupulse.edu"; password = $demoPw }
         $adminToken = $adminLogin.token
         Log "PASS Admin login via Gateway => role=$($adminLogin.user.role) jwtIssued=$([bool]$adminToken)"
 
-        $facLogin = Invoke-Api "POST" "http://localhost:8080/api/auth/login" "" @{ email = "faculty@edupulse.edu"; password = $demoPw }
+        $facLogin = Invoke-Api "POST" "$gwUrl/api/auth/login" "" @{ email = "faculty@edupulse.edu"; password = $demoPw }
         $facultyToken = $facLogin.token
         Log "PASS Faculty login via Gateway => role=$($facLogin.user.role) profileId=$($facLogin.user.profileId)"
 
-        $stuLogin = Invoke-Api "POST" "http://localhost:8080/api/auth/login" "" @{ email = "student@edupulse.edu"; password = $demoPw }
+        $stuLogin = Invoke-Api "POST" "$gwUrl/api/auth/login" "" @{ email = "student@edupulse.edu"; password = $demoPw }
         $studentToken = $stuLogin.token
         Log "PASS Student login via Gateway => role=$($stuLogin.user.role) profileId=$($stuLogin.user.profileId)"
 
-        $me = Invoke-Api "GET" "http://localhost:8080/api/auth/me" $studentToken
+        $me = Invoke-Api "GET" "$gwUrl/api/auth/me" $studentToken
         Log "PASS Protected /api/auth/me => email=$($me.email)"
+        Expect-Fail "RBAC Student denied /api/auth/users" "GET" "$gwUrl/api/auth/users" $studentToken 403
 
-        Expect-Fail "RBAC Student denied /api/auth/users" "GET" "http://localhost:8080/api/auth/users" $studentToken 403
-
-        # Change password round-trip on student account (restored immediately!)
-        Invoke-Api "POST" "http://localhost:8080/api/auth/change-password" $studentToken @{ currentPassword = $demoPw; newPassword = "TempVerify@2026" } | Out-Null
-        $tmpLogin = Invoke-Api "POST" "http://localhost:8080/api/auth/login" "" @{ email = "student@edupulse.edu"; password = "TempVerify@2026" }
-        Invoke-Api "POST" "http://localhost:8080/api/auth/change-password" $tmpLogin.token @{ currentPassword = "TempVerify@2026"; newPassword = $demoPw } | Out-Null
-        Log "PASS Change password round-trip verified and restored"
+        Invoke-Api "POST" "$gwUrl/api/auth/change-password" $studentToken @{ currentPassword = $demoPw; newPassword = "TempVerify@2026" } | Out-Null
+        $tmpLogin = Invoke-Api "POST" "$gwUrl/api/auth/login" "" @{ email = "student@edupulse.edu"; password = "TempVerify@2026" }
+        Invoke-Api "POST" "$gwUrl/api/auth/change-password" $tmpLogin.token @{ currentPassword = "TempVerify@2026"; newPassword = $demoPw } | Out-Null
+        Log "PASS Change-password round-trip verified and restored"
+    } else {
+        Log "SKIP Phase A API tests (api-gateway or auth-service failed to start)"
     }
     Stop-Svc $authProc "auth-service"
 
-    # Phase B: student-service + faculty-service (through Gateway)
+    # Phase B: student-service + faculty-service
+    Log "=== PHASE B: STUDENT SERVICE (:8082) + FACULTY SERVICE (:8083) ==="
     $stuProc = Start-Svc "student-service" 8082 $false
     $facProc = Start-Svc "faculty-service" 8083 $false
-    if ($stuProc -and $gwProc -and $adminToken) {
-        $sum = Invoke-Api "GET" "http://localhost:8080/api/students/summary" $adminToken
+    if ($gwProc -and $stuProc -and $adminToken -and $studentToken) {
+        $sum = Invoke-Api "GET" "$gwUrl/api/students/summary" $adminToken
         Log "PASS StudentService summary => total=$($sum.totalStudents) active=$($sum.activeStudents)"
-        $own = Invoke-Api "GET" "http://localhost:8080/api/students/me" $studentToken
+        $own = Invoke-Api "GET" "$gwUrl/api/students/me" $studentToken
         Log "PASS StudentService /me => roll=$($own.rollNumber)"
-        Expect-Fail "RBAC Student isolated from student #2" "GET" "http://localhost:8080/api/students/2" $studentToken 403
-        # Create unique verification student (non-destructive)
+        Expect-Fail "RBAC Student isolated from student #2" "GET" "$gwUrl/api/students/2" $studentToken 403
         $stamp = Get-Date -Format "HHmmss"
-        $created = Invoke-Api "POST" "http://localhost:8080/api/students" $adminToken @{
+        $created = Invoke-Api "POST" "$gwUrl/api/students" $adminToken @{
             rollNumber = "VT$stamp"; firstName = "Verify"; lastName = "Student"; email = "verify.$stamp@edupulse.edu"
             departmentId = 1; departmentName = "Computer Science & Engineering"; program = "B.Tech"; currentSemester = 5; batchYear = 2026; status = "ACTIVE"
         }
-        Log "PASS Admin created student => id=$($created.id) roll=$($created.rollNumber)"
+        $updated = Invoke-Api "PUT" "$gwUrl/api/students/$($created.id)" $adminToken @{ phone = "+91-9000012345" }
+        Log "PASS Student CRUD (create+update) => id=$($updated.id) roll=$($updated.rollNumber) phone=$($updated.phone)"
+        Invoke-Api "DELETE" "$gwUrl/api/students/$($created.id)" $adminToken | Out-Null
+        Log "PASS Student CRUD (cleanup delete of synthetic VT$stamp)"
+    } else {
+        Log "SKIP StudentService API tests (missing service or token)"
     }
-    if ($facProc -and $gwProc -and $facultyToken) {
-        $fsum = Invoke-Api "GET" "http://localhost:8080/api/faculty/summary" $adminToken
-        $fassign = Invoke-Api "GET" "http://localhost:8080/api/faculty/my-assignments" $facultyToken
+    if ($gwProc -and $facProc -and $adminToken -and $facultyToken) {
+        $fsum = Invoke-Api "GET" "$gwUrl/api/faculty/summary" $adminToken
+        $fassign = Invoke-Api "GET" "$gwUrl/api/faculty/my-assignments" $facultyToken
         Log "PASS FacultyService => totalFaculty=$($fsum.totalFaculty) facultyAssignments=$($fassign.Count)"
+    } else {
+        Log "SKIP FacultyService API tests (missing service or token)"
     }
     Stop-Svc $stuProc "student-service"
     Stop-Svc $facProc "faculty-service"
 
-    # Phase C: course-service + attendance-service
-    $crsProc = Start-Svc "course-service" 8084 $false
-    $attProc = Start-Svc "attendance-service" 8085 $false
-    if ($crsProc -and $gwProc -and $adminToken) {
-        $csum = Invoke-Api "GET" "http://localhost:8080/api/courses/summary" $adminToken
-        Log "PASS CourseService summary => depts=$($csum.totalDepartments) courses=$($csum.totalCourses) enrollments=$($csum.totalEnrollments)"
-        $myEnr = Invoke-Api "GET" "http://localhost:8080/api/enrollments" $studentToken
-        Log "PASS StudentService enrollments => count=$($myEnr.Count)"
+    # Phase C: course-service + attendance-service (with Kafka producers enabled!)
+    Log "=== PHASE C: COURSE SERVICE (:8084) + ATTENDANCE SERVICE (:8085) ==="
+    $crsProc = Start-Svc "course-service" 8084 $useKafka
+    $attProc = Start-Svc "attendance-service" 8085 $useKafka
+    if ($gwProc -and $crsProc -and $adminToken -and $studentToken) {
+        $csum = Invoke-Api "GET" "$gwUrl/api/courses/summary" $adminToken
+        $myEnr = Invoke-Api "GET" "$gwUrl/api/enrollments" $studentToken
+        Log "PASS CourseService => depts=$($csum.totalDepartments) courses=$($csum.totalCourses) enrollments=$($csum.totalEnrollments) studentEnr=$($myEnr.Count)"
+    } else {
+        Log "SKIP CourseService API tests (missing service or token)"
     }
-    if ($attProc -and $gwProc -and $facultyToken) {
-        $asum = Invoke-Api "GET" "http://localhost:8080/api/attendance/summary" $adminToken
-        Log "PASS AttendanceService summary => avg=$($asum.averageAttendance)% lowCount=$($asum.lowAttendanceStudents)"
-        $myAtt = Invoke-Api "GET" "http://localhost:8080/api/attendance/me" $studentToken
-        Log "PASS Student /attendance/me => overall=$($myAtt.overall.percentage)%"
-        # Mark today's attendance for student #3 (Priya) as ABSENT on course 1 to verify workflow
-        Invoke-Api "POST" "http://localhost:8080/api/attendance/mark" $facultyToken @{
+    if ($gwProc -and $attProc -and $adminToken -and $facultyToken -and $studentToken) {
+        $asum = Invoke-Api "GET" "$gwUrl/api/attendance/summary" $adminToken
+        $myAtt = Invoke-Api "GET" "$gwUrl/api/attendance/me" $studentToken
+        Log "PASS AttendanceService => avg=$($asum.averageAttendance)% lowCount=$($asum.lowAttendanceStudents) studentOverall=$($myAtt.overall.percentage)%"
+        Invoke-Api "POST" "$gwUrl/api/attendance/mark" $facultyToken @{
             courseId = 1; courseCode = "CS501"; courseTitle = "Full Stack Web Development"; facultyId = 1
             attendanceDate = (Get-Date -Format "yyyy-MM-dd")
             records = @(@{ studentId = 3; studentRollNumber = "CS2024003"; studentName = "Priya Verma"; status = "ABSENT"; remarks = "Runtime verification" })
         } | Out-Null
-        Log "PASS Faculty marked attendance via Gateway"
+        Log "PASS Faculty marked attendance via Gateway (emits attendance.updated + attendance.low if Kafka UP)"
+    } else {
+        Log "SKIP AttendanceService API tests (missing service or token)"
     }
     Stop-Svc $crsProc "course-service"
     Stop-Svc $attProc "attendance-service"
 
-    # Phase D: result-service + notification-service
-    $resProc = Start-Svc "result-service" 8086 $false
-    $notProc = Start-Svc "notification-service" 8087 $false
-    if ($resProc -and $gwProc -and $adminToken) {
-        $ov = Invoke-Api "GET" "http://localhost:8080/api/analytics/overview" $adminToken
-        Log "PASS ResultService analytics => avg=$($ov.averagePercentage)% pass=$($ov.passPercentage)% highRisk=$($ov.highRiskCount) medRisk=$($ov.mediumRiskCount) lowRisk=$($ov.lowRiskCount)"
-        $myRes = Invoke-Api "GET" "http://localhost:8080/api/results/me" $studentToken
-        Log "PASS Student /results/me => count=$($myRes.Count) sgpa=$($myRes[0].sgpa)"
-        $iv = Invoke-Api "GET" "http://localhost:8080/api/interventions" $facultyToken
-        Log "PASS Faculty /interventions => count=$($iv.Count)"
+    # Phase D: result-service + notification-service (verifies Kafka consumption into MySQL!)
+    Log "=== PHASE D: RESULT SERVICE (:8086) + NOTIFICATION SERVICE (:8087) ==="
+    $resProc = Start-Svc "result-service" 8086 $useKafka
+    $notProc = Start-Svc "notification-service" 8087 $useKafka
+    if ($gwProc -and $resProc -and $adminToken -and $facultyToken -and $studentToken) {
+        $ov = Invoke-Api "GET" "$gwUrl/api/analytics/overview" $adminToken
+        $myRes = Invoke-Api "GET" "$gwUrl/api/results/me" $studentToken
+        $iv = Invoke-Api "GET" "$gwUrl/api/interventions" $facultyToken
+        Log "PASS ResultService analytics => avg=$($ov.averagePercentage)% pass=$($ov.passPercentage)% high=$($ov.highRiskCount) med=$($ov.mediumRiskCount) low=$($ov.lowRiskCount)"
+        Log "PASS Student /results/me => count=$($myRes.Count) sgpa=$($myRes[0].sgpa) | Faculty /interventions => count=$($iv.Count)"
+    } else {
+        Log "SKIP ResultService API tests (missing service or token)"
     }
-    if ($notProc -and $gwProc -and $studentToken) {
-        $unread = Invoke-Api "GET" "http://localhost:8080/api/notifications/unread-count" $studentToken
-        $faqs = Invoke-Api "GET" "http://localhost:8080/api/faqs" ""
-        $anns = Invoke-Api "GET" "http://localhost:8080/api/announcements" $studentToken
+    if ($gwProc -and $notProc -and $studentToken) {
+        if ($useKafka) {
+            Start-Sleep -Seconds 6 # allow consumer group to drain attendance.updated / attendance.low events
+        }
+        $unread = Invoke-Api "GET" "$gwUrl/api/notifications/unread-count" $studentToken
+        $faqs = Invoke-Api "GET" "$gwUrl/api/faqs" ""
+        $anns = Invoke-Api "GET" "$gwUrl/api/announcements" $studentToken
         Log "PASS NotificationService => studentUnread=$($unread.unreadCount) faqs=$($faqs.Count) announcements=$($anns.Count)"
+        $notifAfter = [int](& $MysqlExe -u $DbUser --batch --skip-column-names -e "SELECT COUNT(*) FROM edupulse_notification.notifications;" 2>&1)
+        if ($useKafka -and ($notifAfter -gt $notifBefore)) {
+            Log "PASS Kafka->NotificationService->MySQL verified (notifications grew $notifBefore -> $notifAfter)"
+        } elseif ($useKafka) {
+            Log "WARN Kafka enabled but notification count unchanged ($notifBefore -> $notifAfter)"
+        } else {
+            Log "SKIP Kafka->MySQL persistence delta check (Kafka disabled)"
+        }
+    } else {
+        Log "SKIP NotificationService API tests (missing service or token)"
     }
     Stop-Svc $resProc "result-service"
     Stop-Svc $notProc "notification-service"
     Stop-Svc $gwProc "api-gateway"
 
-    # Final table row counts verification
+    # Final Row Counts
     Log "=== DATABASE TABLE ROW COUNTS ==="
-    $checks = @(
+    foreach ($q in @(
         "SELECT 'auth.users', COUNT(*) FROM edupulse_auth.users",
         "SELECT 'student.students', COUNT(*) FROM edupulse_student.students",
         "SELECT 'faculty.faculty', COUNT(*) FROM edupulse_faculty.faculty",
@@ -239,15 +376,14 @@ try {
         "SELECT 'notification.notifications', COUNT(*) FROM edupulse_notification.notifications",
         "SELECT 'notification.faqs', COUNT(*) FROM edupulse_notification.faqs",
         "SELECT 'notification.tickets', COUNT(*) FROM edupulse_notification.support_tickets"
-    )
-    foreach ($q in $checks) {
+    )) {
         $row = & $MysqlExe -u $DbUser --batch --skip-column-names -e $q 2>&1
         Log "ROWCOUNT $row"
     }
-
     Log "=== COMPLETE ==="
 } finally {
-    # Clear password variables from memory immediately
+    Stop-Svc $gwProc "api-gateway"
+    Stop-Kafka-IfStarted $kafkaStarted
     $plainPwd = $null
     Remove-Item Env:\MYSQL_PWD -ErrorAction SilentlyContinue
     Remove-Item Env:\DB_PASSWORD -ErrorAction SilentlyContinue

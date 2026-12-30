@@ -18,5 +18,5 @@ foreach ($svc in $services) {
     Start-Sleep -Seconds 3
 }
 
-Write-Host "All services launched. Gateway: http://localhost:8080" -ForegroundColor Green
+Write-Host "All services launched. Gateway: http://localhost:18080" -ForegroundColor Green
 Write-Host "Run frontend with: cd frontend && npm run dev" -ForegroundColor Yellow

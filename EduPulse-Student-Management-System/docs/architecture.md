@@ -2,9 +2,9 @@
 
 ```mermaid
 flowchart TB
-    UI["React 18 + TypeScript + Vite (:5173)\nTailwind CSS · Recharts · Axios"] --> GW["Spring Cloud API Gateway (:8080)\nJWT Validation · Spoof Header Stripping · CORS"]
+    UI["React 18 + TypeScript + Vite (:5173)\nTailwind CSS · Recharts · Axios"] --> GW["Spring Cloud API Gateway (:18080)\nJWT Validation · Spoof Header Stripping · CORS"]
 
-    GW --> AUTH["auth-service (:8081)"]
+    GW --> AUTH["auth-service (:18081)"]
     GW --> STU["student-service (:8082)"]
     GW --> FAC["faculty-service (:8083)"]
     GW --> CRS["course-service (:8084)"]
